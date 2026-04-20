@@ -1,0 +1,1 @@
+"""Leo Mind application package."""
