@@ -10,7 +10,7 @@ from typing import Any
 
 import pandas as pd
 
-from app.csv_loader import SKIP_FILE_NAMES
+from app.csv_loader import LEO_DATAVALUES_REGISTRY, SKIP_FILE_NAMES
 
 CSV_DIR = Path("data/csv")
 SQLITE_PATH = Path("data/biosphere2.db")
@@ -20,6 +20,10 @@ MAX_ROWS_PER_TEXT_CHUNK = 40
 LARGE_FILE_THRESHOLD_BYTES = int(os.getenv("CSV_LARGE_FILE_BYTES", str(100 * 1024 * 1024)))
 LARGE_FILE_READ_NROWS = int(os.getenv("CSV_LARGE_FILE_NROWS", "50000"))
 SQLITE_CHUNKSIZE_ROWS = int(os.getenv("CSV_SQLITE_CHUNKSIZE", "50000"))
+DATAVALUES_MAX_VARIABLE_CHUNKS = int(os.getenv("CSV_DATAVALUES_MAX_VARIABLE_CHUNKS", "800"))
+_SCHEMA_TYPE_MAP: dict[str, str] = {
+    row["schema"]: row["schema_type"] for row in LEO_DATAVALUES_REGISTRY
+}
 
 
 def _sanitize_sql_table(schema: str, stem: str) -> str:
@@ -114,6 +118,166 @@ def _pick_datetime_column(df: pd.DataFrame) -> str | None:
         if len(sample) and pd.to_datetime(sample, errors="coerce").notna().mean() > 0.5:
             return str(c)
     return None
+
+
+def _get_schema_type(schema: str) -> str:
+    return _SCHEMA_TYPE_MAP.get(schema, "standard")
+
+
+def _is_datavalues_file(filename: str) -> bool:
+    up = filename.upper()
+    return up == "DATAVALUES.CSV" or up == "DATAVALUESOCEAN.CSV" or up.startswith("DATAVALUES_")
+
+
+def _chunks_from_standard_datavalues(
+    df: pd.DataFrame,
+    *,
+    schema: str,
+    stem: str,
+    title: str,
+    sql_table: str,
+) -> list[dict[str, str]]:
+    """Summarize standard/ocean DATAVALUES long format by VARIABLEID."""
+    out: list[dict[str, str]] = []
+    dfx = df.copy()
+    val_col = next(c for c in dfx.columns if str(c).upper() == "DATAVALUE")
+    var_col = next(c for c in dfx.columns if str(c).upper() == "VARIABLEID")
+    site_col = next((c for c in dfx.columns if str(c).upper() == "SITEID"), None)
+    dt_col = next((c for c in dfx.columns if str(c).upper() == "LOCALDATETIME"), None)
+    if dt_col is None:
+        dt_col = next((c for c in dfx.columns if str(c).upper() == "DATETIMEUTC"), None)
+
+    dfx[val_col] = pd.to_numeric(dfx[val_col], errors="coerce")
+    dfx = dfx.dropna(subset=[val_col, var_col])
+    if dfx.empty:
+        return out
+    if dt_col is not None:
+        dfx[dt_col] = pd.to_datetime(dfx[dt_col], errors="coerce")
+
+    grouped = dfx.groupby(var_col, dropna=True)
+    emitted = 0
+    for variable_id, group in grouped:
+        if emitted >= max(1, DATAVALUES_MAX_VARIABLE_CHUNKS):
+            break
+        vals = group[val_col].dropna()
+        if vals.empty:
+            continue
+        site_ids: list[str] = []
+        if site_col is not None and site_col in group.columns:
+            uniq = group[site_col].dropna().astype(str).unique().tolist()
+            site_ids = uniq[:10]
+        date_range = ""
+        if dt_col is not None and dt_col in group.columns:
+            vd = group[dt_col].dropna()
+            if not vd.empty:
+                date_range = f", date_range={vd.min().date().isoformat()}..{vd.max().date().isoformat()}"
+
+        text = (
+            f"[{schema}.{stem}.csv] variable_id={variable_id}, n_readings={len(vals)}, "
+            f"mean={float(vals.mean()):.6g}, min={float(vals.min()):.6g}, "
+            f"max={float(vals.max()):.6g}, std={float(vals.std()):.6g}{date_range}"
+        )
+        if site_ids:
+            text += f", site_ids={site_ids}"
+        out.append(
+            {
+                "text": text[:12000],
+                "title": title,
+                "source_type": "csv_datavalues_standard",
+                "schema": schema,
+                "table": sql_table,
+                "variable_id": str(variable_id),
+            }
+        )
+        emitted += 1
+    return out
+
+
+def _chunks_from_csat3_datavalues(
+    df: pd.DataFrame,
+    *,
+    schema: str,
+    stem: str,
+    title: str,
+    sql_table: str,
+) -> list[dict[str, str]]:
+    """Summarize HF CSAT3 DATAVALUES variant (UX/UY/UZ/SOUND/TS) by SENSORID."""
+    out: list[dict[str, str]] = []
+    dfx = df.copy()
+    sensor_col = next((c for c in dfx.columns if str(c).upper() == "SENSORID"), None)
+    dt_col = next((c for c in dfx.columns if str(c).upper() == "LOCALDATETIME"), None)
+    numeric_cols = [
+        c for c in dfx.columns if str(c).upper() in {"UX", "UY", "UZ", "SOUND", "TS"}
+    ]
+    if not numeric_cols:
+        return out
+    for c in numeric_cols:
+        dfx[c] = pd.to_numeric(dfx[c], errors="coerce")
+    if dt_col is not None:
+        dfx[dt_col] = pd.to_datetime(dfx[dt_col], errors="coerce")
+
+    if sensor_col is None:
+        grouped = [("unknown", dfx)]
+    else:
+        grouped = list(dfx.groupby(sensor_col, dropna=False))
+    for sensor_id, group in grouped[: max(1, DATAVALUES_MAX_VARIABLE_CHUNKS)]:
+        stats_parts: list[str] = []
+        for col in numeric_cols:
+            series = group[col].dropna()
+            if series.empty:
+                continue
+            stats_parts.append(
+                f"{str(col).lower()}: mean={float(series.mean()):.6g}, "
+                f"min={float(series.min()):.6g}, max={float(series.max()):.6g}"
+            )
+        if not stats_parts:
+            continue
+        date_range = ""
+        if dt_col is not None:
+            vd = group[dt_col].dropna()
+            if not vd.empty:
+                date_range = f", date_range={vd.min().isoformat()}..{vd.max().isoformat()}"
+        text = (
+            f"[{schema}.{stem}.csv] sensor_id={sensor_id}, n_readings={len(group)}{date_range}, "
+            f"measurements: {'; '.join(stats_parts)}"
+        )
+        out.append(
+            {
+                "text": text[:12000],
+                "title": title,
+                "source_type": "csv_datavalues_csat3",
+                "schema": schema,
+                "table": sql_table,
+                "variable_id": str(sensor_id),
+            }
+        )
+    return out
+
+
+def _dispatch_datavalues_chunks(
+    df: pd.DataFrame,
+    *,
+    schema: str,
+    stem: str,
+    title: str,
+    sql_table: str,
+) -> list[dict[str, str]]:
+    schema_type = _get_schema_type(schema)
+    if schema_type == "csat3_hf":
+        return _chunks_from_csat3_datavalues(
+            df,
+            schema=schema,
+            stem=stem,
+            title=title,
+            sql_table=sql_table,
+        )
+    return _chunks_from_standard_datavalues(
+        df,
+        schema=schema,
+        stem=stem,
+        title=title,
+        sql_table=sql_table,
+    )
 
 
 def _agg_time_series(df: pd.DataFrame, label: str, dt_col: str, num_cols: list[str]) -> list[str]:
@@ -215,6 +379,30 @@ def build_csv_chunks(csv_dir: Path | str | None = None) -> list[Any]:
             "schema": schema,
             "table": sql_table,
         }
+
+        if _is_datavalues_file(csv_path.name):
+            for dv in _dispatch_datavalues_chunks(
+                df,
+                schema=schema,
+                stem=stem,
+                title=title,
+                sql_table=sql_table,
+            ):
+                chunks.append(
+                    Chunk(
+                        id=f"csv:{chunk_idx}",
+                        text=dv["text"],
+                        metadata={
+                            "title": dv["title"],
+                            "source_type": dv["source_type"],
+                            "schema": dv["schema"],
+                            "table": dv["table"],
+                            "variable_id": dv["variable_id"],
+                        },
+                    )
+                )
+                chunk_idx += 1
+            continue
 
         if kind == "time_series":
             dt_col = _pick_datetime_column(df)

@@ -24,11 +24,25 @@ DEFAULT_BOX_SCHEMA_FOLDERS: dict[str, str] = {
     "LEO_GENERAL": "368211604177",
 }
 
-# Known unusable or unsafe to ingest whole-file
+# Targeted LEO DATAVALUES inventory (Spring 2026 snapshot).
+# Includes variant filenames/schemas for HF and ocean biome feeds.
+LEO_DATAVALUES_REGISTRY: list[dict[str, str]] = [
+    {"schema": "LEO_CENTER", "file_id": "2155264778142", "filename": "DATAVALUES.csv", "schema_type": "standard"},
+    {"schema": "LEO_EAST", "file_id": "2155687600497", "filename": "DATAVALUES.csv", "schema_type": "standard"},
+    {"schema": "LEO_WEST", "file_id": "2155468350260", "filename": "DATAVALUES.csv", "schema_type": "standard"},
+    {"schema": "LEO_MINI", "file_id": "2149233272498", "filename": "DATAVALUES.csv", "schema_type": "standard"},
+    {"schema": "LEO_GENERAL", "file_id": "2148029197940", "filename": "DATAVALUES.csv", "schema_type": "standard"},
+    {"schema": "LEO_CHEM", "file_id": "2148002739910", "filename": "DATAVALUES.csv", "schema_type": "standard"},
+    {"schema": "LEO_GUEST", "file_id": "2148009918005", "filename": "DATAVALUESOCEAN.csv", "schema_type": "ocean"},
+    {"schema": "LEO_CENTER_HF", "file_id": "2148039522577", "filename": "DATAVALUES_CSAT3.csv", "schema_type": "csat3_hf"},
+    {"schema": "LEO_EAST_HF", "file_id": "2148014720661", "filename": "DATAVALUES_CSAT3.csv", "schema_type": "csat3_hf"},
+    {"schema": "LEO_WEST_HF", "file_id": "2148019983946", "filename": "DATAVALUES_CSAT3.csv", "schema_type": "csat3_hf"},
+]
+
+# Known unusable files to skip
 SKIP_FILE_NAMES = frozenset(
     {
         "EXPERIMENTLOG.csv",  # header-only in many exports
-        "DATAVALUES.csv",  # can be huge (tens of GB); use dedicated pipeline if needed
     }
 )
 
@@ -173,6 +187,123 @@ def sync_from_box_oracle_schemas(
     return touched
 
 
+def sync_from_box_leo_datavalues(
+    *,
+    root_folder_id: str | None = None,
+) -> list[Path]:
+    """
+    Download only DATAVALUES.csv from child folders whose names start with "LEO".
+
+    Folder discovery happens dynamically under ``BOX_B2_ORACLE_ROOT_FOLDER_ID`` (default
+    root: Biosphere 2 Oracle DB Data (Spring 2026)).
+    """
+    CSV_DIR.mkdir(parents=True, exist_ok=True)
+    client = authenticate_box()
+    index = _load_index()
+    touched: list[Path] = []
+    schema_filter_raw = os.getenv("BOX_LEO_SCHEMAS", "").strip()
+    schema_filter = {
+        s.strip().upper()
+        for s in schema_filter_raw.split(",")
+        if s.strip()
+    }
+
+    # Optional soft cap to avoid accidental 60-80GB downloads.
+    # Set BOX_CSV_MAX_DOWNLOAD_GB=0 to disable the cap.
+    limit_raw = os.getenv("BOX_CSV_MAX_DOWNLOAD_GB", "5").strip()
+    try:
+        limit_gb = float(limit_raw)
+    except ValueError:
+        limit_gb = 5.0
+    size_limit = float("inf") if limit_gb <= 0 else limit_gb * 1024**3
+
+    root_id = (root_folder_id or BOX_B2_ORACLE_ROOT_FOLDER_ID).strip()
+    # Direct-ID path first (fast, avoids listing giant folders).
+    for entry in LEO_DATAVALUES_REGISTRY:
+        schema_name = entry["schema"]
+        file_id = entry["file_id"]
+        filename = entry["filename"]
+        if schema_filter and schema_name.upper() not in schema_filter:
+            continue
+        schema_dir = CSV_DIR / schema_name
+        schema_dir.mkdir(parents=True, exist_ok=True)
+        cache_key = f"{schema_name}/{filename}"
+        local_path = schema_dir / filename
+
+        try:
+            finfo = client.file(file_id).get()
+            fsize = int(getattr(finfo, "size", 0) or 0)
+        except Exception:
+            fsize = 0
+        if fsize > size_limit:
+            continue
+
+        if local_path.exists():
+            digest_existing = _sha256_file(local_path)
+            if index.get(cache_key) == digest_existing:
+                touched.append(local_path)
+                continue
+
+        tmp_path = local_path.with_suffix(local_path.suffix + ".part")
+        try:
+            with tmp_path.open("wb") as out:
+                client.file(file_id).download_to(out)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            continue
+        tmp_path.replace(local_path)
+        index[cache_key] = _sha256_file(local_path)
+        touched.append(local_path)
+
+    # Optional dynamic fallback: discover additional LEO* folders not in fixed map.
+    root = client.folder(root_id).get()
+    known = {entry["schema"].upper() for entry in LEO_DATAVALUES_REGISTRY}
+    for item in root.get_items(limit=5000):
+        if item.type != "folder":
+            continue
+        folder_name = (getattr(item, "name", "") or "").strip()
+        folder_upper = folder_name.upper()
+        if not folder_upper.startswith("LEO") or folder_upper in known:
+            continue
+        if schema_filter and folder_upper not in schema_filter:
+            continue
+
+        schema_dir = CSV_DIR / folder_name
+        schema_dir.mkdir(parents=True, exist_ok=True)
+        folder = client.folder(item.id).get()
+        for child in folder.get_items(limit=5000):
+            if child.type != "file":
+                continue
+            name = getattr(child, "name", "") or ""
+            up = name.upper()
+            if not (up == "DATAVALUES.CSV" or up == "DATAVALUESOCEAN.CSV" or up.startswith("DATAVALUES_")):
+                continue
+
+            cache_key = f"{folder_name}/{name}"
+            local_path = schema_dir / name
+            if local_path.exists():
+                digest_existing = _sha256_file(local_path)
+                if index.get(cache_key) == digest_existing:
+                    touched.append(local_path)
+                    continue
+
+            tmp_path = local_path.with_suffix(local_path.suffix + ".part")
+            try:
+                with tmp_path.open("wb") as out:
+                    client.file(child.id).download_to(out)
+            except Exception:
+                if tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
+                continue
+            tmp_path.replace(local_path)
+            index[cache_key] = _sha256_file(local_path)
+            touched.append(local_path)
+
+    _save_index(index)
+    return touched
+
+
 def sync_from_box_flat_folder(folder_name: str | None = None) -> list[Path]:
     """
     Legacy: download all *.csv from a single Box folder into CSV_DIR (flat).
@@ -233,12 +364,16 @@ def sync_from_box(folder_name: str | None = None) -> list[Path]:
     Box CSV sync entry point.
 
     - ``BOX_CSV_LAYOUT=flat`` — single folder (``BOX_FOLDER_ID`` or search by ``folder_name``).
+    - ``BOX_CSV_LAYOUT=leo_datavalues`` — dynamic discovery under root: only folders
+      starting with ``LEO`` and only ``DATAVALUES.csv`` from each.
     - Default **oracle_schemas** — uses ``BOX_SCHEMA_FOLDERS_JSON`` or built-in schema folder IDs
       and writes ``data/csv/<SCHEMA>/*.csv``.
     """
     layout = os.getenv("BOX_CSV_LAYOUT", "oracle_schemas").strip().lower()
     if layout == "flat":
         return sync_from_box_flat_folder(folder_name)
+    if layout == "leo_datavalues":
+        return sync_from_box_leo_datavalues()
     return sync_from_box_oracle_schemas()
 
 
